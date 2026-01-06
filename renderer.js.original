@@ -1,0 +1,1788 @@
+const { ipcRenderer } = require('electron');
+
+// Set up PDF.js worker
+if (typeof pdfjsLib !== 'undefined') {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+} else {
+    console.error('PDF.js library not loaded!');
+}
+
+// State
+let currentPdf = null;
+let currentPage = 1;
+let totalPages = 0;
+let zoomLevel = 1.0; // Fixed zoom level - zooming disabled
+let currentTool = 'text';
+let annotations = [];
+let currentFilePath = null;
+let pdfDoc = null;
+let pdfLibDoc = null; // PDF-lib document for editing
+let textItems = {}; // Store text items by page: { pageNum: [{text, x, y, width, height, fontSize, fontName}] }
+let textEdits = {}; // Store text edits: { pageNum: [{originalText, newText, x, y, ...}] }
+let currentViewport = null; // Store current viewport for zoom calculations
+let newTextProperties = null; // Store font properties for new text being added
+let newTextClickPosition = null; // Store click position for new text
+
+// Canvas for annotations
+const annotationCanvas = document.getElementById('annotationCanvas');
+const ctx = annotationCanvas.getContext('2d');
+let isDrawing = false;
+let lastX = 0;
+let lastY = 0;
+
+// DOM Elements
+const pdfViewer = document.getElementById('pdfViewer');
+const pdfContainer = document.getElementById('pdfContainer');
+const emptyState = document.getElementById('emptyState');
+const pageInfo = document.getElementById('pageInfo');
+const prevPageBtn = document.getElementById('prevPageBtn');
+const nextPageBtn = document.getElementById('nextPageBtn');
+const openBtn = document.getElementById('openBtn');
+const saveBtn = document.getElementById('saveBtn');
+const saveAsBtn = document.getElementById('saveAsBtn');
+const openEmptyBtn = document.getElementById('openEmptyBtn');
+const textToolBtn = document.getElementById('textToolBtn');
+const highlightToolBtn = document.getElementById('highlightToolBtn');
+const drawToolBtn = document.getElementById('drawToolBtn');
+const eraseToolBtn = document.getElementById('eraseToolBtn');
+const colorPicker = document.getElementById('colorPicker');
+const strokeWidth = document.getElementById('strokeWidth');
+const strokeWidthValue = document.getElementById('strokeWidthValue');
+const textModal = document.getElementById('textModal');
+const textModalTitle = document.getElementById('textModalTitle');
+const textInput = document.getElementById('textInput');
+const textAddBtn = document.getElementById('textAddBtn');
+const textCancelBtn = document.getElementById('textCancelBtn');
+const textOverlay = document.getElementById('textOverlay');
+
+// Handle paste events to preserve formatting while maintaining PDF font
+textInput.addEventListener('paste', (e) => {
+    e.preventDefault();
+    
+    // Get pasted content
+    const pastedText = (e.clipboardData || window.clipboardData).getData('text/plain');
+    
+    // If we're adding new text, detect font properties from nearby text
+    if (!currentEditingTextItem && newTextProperties) {
+        // Use detected font properties
+        const fontSize = parseFloat(newTextFontSize.value) || newTextProperties.fontSize || 16;
+        newTextFontSize.value = fontSize;
+        newTextFontSizeDisplay.textContent = fontSize + 'pt';
+    }
+    
+    // Insert pasted text at cursor position
+    const start = textInput.selectionStart;
+    const end = textInput.selectionEnd;
+    const currentText = textInput.value;
+    
+    // Insert pasted text, preserving line breaks
+    textInput.value = currentText.substring(0, start) + pastedText + currentText.substring(end);
+    
+    // Set cursor position after pasted text
+    const newCursorPos = start + pastedText.length;
+    textInput.setSelectionRange(newCursorPos, newCursorPos);
+    
+    // Trigger input event to update any listeners
+    textInput.dispatchEvent(new Event('input'));
+});
+const newTextControls = document.getElementById('newTextControls');
+const newTextFontSize = document.getElementById('newTextFontSize');
+const newTextFontSizeDisplay = document.getElementById('newTextFontSizeDisplay');
+let currentEditingTextItem = null;
+
+// Event Listeners
+openBtn.addEventListener('click', async () => {
+    const result = await ipcRenderer.invoke('open-file-dialog');
+    if (result.success) {
+        await loadPdf(result.filePath);
+    }
+});
+
+openEmptyBtn.addEventListener('click', async () => {
+    const result = await ipcRenderer.invoke('open-file-dialog');
+    if (result.success) {
+        await loadPdf(result.filePath);
+    }
+});
+
+saveBtn.addEventListener('click', async () => {
+    if (currentFilePath) {
+        await savePdf(currentFilePath);
+    }
+});
+
+saveAsBtn.addEventListener('click', async () => {
+    const result = await ipcRenderer.invoke('save-file-dialog');
+    if (result.success) {
+        await savePdf(result.filePath);
+    }
+});
+
+prevPageBtn.addEventListener('click', async () => {
+    if (currentPage > 1) {
+        currentPage--;
+        await renderPage(currentPage);
+        updatePageInfo();
+    }
+});
+
+nextPageBtn.addEventListener('click', async () => {
+    if (currentPage < totalPages) {
+        currentPage++;
+        await renderPage(currentPage);
+        updatePageInfo();
+    }
+});
+
+// Zoom functionality removed - fixed at 100% to prevent text disappearing
+
+// Tool selection
+textToolBtn.addEventListener('click', () => setTool('text'));
+highlightToolBtn.addEventListener('click', () => setTool('highlight'));
+drawToolBtn.addEventListener('click', () => setTool('draw'));
+eraseToolBtn.addEventListener('click', () => setTool('erase'));
+
+// Initialize tool state (text tool is default, so zoom should be disabled)
+setTool(currentTool);
+
+strokeWidth.addEventListener('input', (e) => {
+    strokeWidthValue.textContent = e.target.value + 'px';
+});
+
+// Font size control for new text
+if (newTextFontSize) {
+    newTextFontSize.addEventListener('input', (e) => {
+        newTextFontSizeDisplay.textContent = e.target.value + 'pt';
+    });
+}
+
+// Font size control for new text
+if (newTextFontSize) {
+    newTextFontSize.addEventListener('input', (e) => {
+        newTextFontSizeDisplay.textContent = e.target.value + 'pt';
+    });
+}
+
+textAddBtn.addEventListener('click', () => {
+    const text = textInput.value.trim();
+    if (text || currentEditingTextItem) { // Allow empty text for deletion
+        if (currentEditingTextItem) {
+            // Editing existing text
+            const oldText = currentEditingTextItem.textItem.text;
+            editTextItem(currentEditingTextItem, text);
+            
+            // Show visual feedback that text was edited
+            if (currentEditingTextItem && currentEditingTextItem.textDiv) {
+                const textDiv = currentEditingTextItem.textDiv; // Store reference
+                textDiv.classList.remove('editing');
+                // Add a temporary highlight to show it was edited
+                textDiv.style.background = 'rgba(255, 107, 157, 0.4)';
+                setTimeout(() => {
+                    // Check if element still exists before accessing
+                    if (textDiv && textDiv.parentNode) {
+                        textDiv.style.background = '';
+                    }
+                }, 1000);
+            }
+            
+            console.log(`Text edited: "${oldText}" -> "${text}"`);
+        } else {
+            // Adding new text
+            addTextAnnotation(text);
+        }
+        textModal.classList.remove('show');
+        textInput.value = '';
+        textInput.placeholder = 'Enter text here...';
+        currentEditingTextItem = null;
+        textAddBtn.textContent = '✨ Add';
+        newTextControls.style.display = 'none';
+        newTextProperties = null;
+        newTextClickPosition = null;
+    }
+});
+
+textCancelBtn.addEventListener('click', () => {
+    // Remove editing class if editing
+    if (currentEditingTextItem && currentEditingTextItem.textDiv) {
+        currentEditingTextItem.textDiv.classList.remove('editing');
+    }
+    textModal.classList.remove('show');
+    textInput.value = '';
+    textInput.placeholder = 'Enter text here...';
+    currentEditingTextItem = null;
+    textAddBtn.textContent = '✨ Add';
+    newTextControls.style.display = 'none';
+    newTextProperties = null;
+    newTextClickPosition = null;
+});
+
+// IPC Listeners
+ipcRenderer.on('file-opened', async (event, filePath) => {
+    await loadPdf(filePath);
+});
+
+ipcRenderer.on('save-pdf', async () => {
+    if (currentFilePath) {
+        await savePdf(currentFilePath);
+    }
+});
+
+ipcRenderer.on('save-pdf-as', async (event, filePath) => {
+    await savePdf(filePath);
+});
+
+// Functions
+async function loadPdf(filePath) {
+    try {
+        const result = await ipcRenderer.invoke('read-file', filePath);
+        if (!result.success) {
+            alert('Error loading PDF: ' + result.error);
+            return;
+        }
+
+        currentFilePath = filePath;
+        const receivedBuffer = result.data;
+        
+        // Always create a fresh copy of the ArrayBuffer to avoid detached buffer issues
+        // ArrayBuffers transferred via IPC can become detached, so we create a new one
+        let arrayBuffer;
+        try {
+            // Try to get the size - this will throw if buffer is detached
+            const bufferSize = receivedBuffer.byteLength;
+            console.log('Creating fresh ArrayBuffer copy, original size:', bufferSize);
+            
+            // Create a fresh copy
+            arrayBuffer = new ArrayBuffer(bufferSize);
+            const sourceView = new Uint8Array(receivedBuffer);
+            const targetView = new Uint8Array(arrayBuffer);
+            targetView.set(sourceView);
+            console.log('Fresh ArrayBuffer created, size:', arrayBuffer.byteLength);
+        } catch (error) {
+            console.error('ArrayBuffer is detached or invalid:', error);
+            throw new Error('Failed to process PDF file: ArrayBuffer is detached. Please try opening the file again.');
+        }
+        
+        // Check if PDF.js is available
+        if (typeof pdfjsLib === 'undefined') {
+            throw new Error('PDF.js library is not loaded. Please refresh the page.');
+        }
+        
+        // Create a copy for PDF.js
+        const pdfJsArrayBuffer = new ArrayBuffer(arrayBuffer.byteLength);
+        const pdfJsSource = new Uint8Array(arrayBuffer);
+        const pdfJsTarget = new Uint8Array(pdfJsArrayBuffer);
+        pdfJsTarget.set(pdfJsSource);
+        
+        // Load with PDF.js for viewing
+        const loadingTask = pdfjsLib.getDocument({ data: pdfJsArrayBuffer });
+        pdfDoc = await loadingTask.promise;
+        totalPages = pdfDoc.numPages;
+        currentPage = 1;
+        annotations = [];
+        textItems = {};
+        textEdits = {};
+        
+        // Load with PDF-lib for editing (wrap in try-catch in case it fails)
+        try {
+            // Wait a bit to ensure PDFLib is loaded from CDN
+            let attempts = 0;
+            while (typeof PDFLib === 'undefined' && attempts < 10) {
+                console.log('Waiting for PDFLib to load... attempt', attempts + 1);
+                await new Promise(resolve => setTimeout(resolve, 200));
+                attempts++;
+            }
+            
+            if (typeof PDFLib === 'undefined') {
+                throw new Error('PDF-lib library failed to load from CDN after 2 seconds. Please check your internet connection and refresh the page.');
+            }
+            
+            const { PDFDocument } = PDFLib;
+            
+            // Create a fresh copy of the ArrayBuffer for pdf-lib
+            // This is critical - pdf-lib cannot work with detached ArrayBuffers
+            const pdfLibArrayBuffer = new ArrayBuffer(arrayBuffer.byteLength);
+            const pdfLibSource = new Uint8Array(arrayBuffer);
+            const pdfLibTarget = new Uint8Array(pdfLibArrayBuffer);
+            pdfLibTarget.set(pdfLibSource);
+            
+            console.log('Loading PDF with pdf-lib, arrayBuffer size:', pdfLibArrayBuffer.byteLength);
+            pdfLibDoc = await PDFDocument.load(pdfLibArrayBuffer);
+            console.log('✓ PDF loaded successfully with pdf-lib');
+        } catch (pdfLibError) {
+            console.error('✗ Error loading PDF with pdf-lib:', pdfLibError);
+            console.error('Error details:', pdfLibError.stack);
+            const errorMsg = pdfLibError.message || 'Unknown error';
+            alert('⚠️ Warning: Could not load PDF for editing.\n\nError: ' + errorMsg + '\n\nYou can still view and highlight text, but saving edits requires PDF-lib.\n\nPlease:\n1. Check your internet connection\n2. Refresh the page (Cmd/Ctrl+R)\n3. Try opening the PDF again');
+            // Continue without pdf-lib - user can still view but editing might be limited
+            pdfLibDoc = null;
+        }
+
+        // Show PDF viewer, hide empty state
+        emptyState.classList.add('hidden');
+        pdfViewer.style.display = 'flex';
+        
+        // Enable buttons
+        saveBtn.disabled = false;
+        saveAsBtn.disabled = false;
+        prevPageBtn.disabled = false;
+        nextPageBtn.disabled = false;
+
+        // Render first page
+        await renderPage(1);
+        updatePageInfo();
+    } catch (error) {
+        alert('Error loading PDF: ' + error.message);
+        console.error('Full error:', error);
+        // Reset state on error
+        emptyState.classList.remove('hidden');
+        pdfViewer.style.display = 'none';
+        saveBtn.disabled = true;
+        saveAsBtn.disabled = true;
+    }
+}
+
+async function renderPage(pageNum) {
+    try {
+        const page = await pdfDoc.getPage(pageNum);
+        const viewport = page.getViewport({ scale: zoomLevel });
+        
+        // Store current viewport for zoom calculations
+        currentViewport = viewport;
+        
+        // Create canvas for PDF page
+        const canvas = document.createElement('canvas');
+        const context = canvas.getContext('2d');
+        canvas.height = viewport.height;
+        canvas.width = viewport.width;
+        canvas.className = 'pdf-page';
+
+        // Remove old page canvases and text overlay
+        pdfViewer.innerHTML = '';
+        textOverlay.innerHTML = '';
+        pdfViewer.appendChild(canvas);
+
+        // Render PDF page
+        const renderContext = {
+            canvasContext: context,
+            viewport: viewport
+        };
+        await page.render(renderContext).promise;
+
+        // Extract and display text items (don't fail if this errors)
+        try {
+            await extractAndDisplayText(page, pageNum, viewport);
+            // Edits are applied inside extractAndDisplayText before creating DOM elements
+            // But we still need to apply visual feedback and restore new text items
+            applyEditsToPage(pageNum);
+        } catch (textError) {
+            console.warn('Text extraction failed, continuing without text editing:', textError);
+        }
+
+        // Update annotation canvas and text overlay
+        // Use requestAnimationFrame to ensure DOM is ready
+        requestAnimationFrame(() => {
+            updateAnnotationCanvas(viewport.width, viewport.height);
+            // Hide original text after canvas is positioned
+            hideOriginalTextForEdits(pageNum, viewport);
+        });
+        setTimeout(() => {
+            updateAnnotationCanvas(viewport.width, viewport.height);
+            // Hide original text after canvas is positioned
+            hideOriginalTextForEdits(pageNum, viewport);
+        }, 100);
+        setTimeout(() => {
+            updateAnnotationCanvas(viewport.width, viewport.height);
+            // Hide original text after canvas is positioned
+            hideOriginalTextForEdits(pageNum, viewport);
+        }, 300);
+        
+        // Re-render annotations (but don't clear white rectangles for edited text)
+        redrawAnnotations();
+        // Also hide original text immediately (will be redrawn after positioning)
+        hideOriginalTextForEdits(pageNum, viewport);
+        
+        // Update current page number
+        currentPage = pageNum;
+        
+        // Update page info to reflect current page
+        updatePageInfo();
+    } catch (error) {
+        console.error('Error rendering page:', error);
+        alert('Error rendering page ' + pageNum + ': ' + error.message);
+    }
+}
+
+function updateAnnotationCanvas(width, height) {
+    const pdfPage = document.querySelector('.pdf-page');
+    if (!pdfPage) {
+        console.warn('PDF page not found for positioning');
+        return;
+    }
+
+    // Get the PDF page's position relative to the container
+    const pdfContainerRect = pdfContainer.getBoundingClientRect();
+    const pdfPageRect = pdfPage.getBoundingClientRect();
+    
+    // Calculate position relative to pdfContainer (parent of both pdfViewer and textOverlay)
+    const relativeTop = pdfPageRect.top - pdfContainerRect.top + pdfContainer.scrollTop;
+    const relativeLeft = pdfPageRect.left - pdfContainerRect.left + pdfContainer.scrollLeft;
+
+    console.log('Positioning overlay:', {
+        pdfPageRect: { top: pdfPageRect.top, left: pdfPageRect.left, width: pdfPageRect.width, height: pdfPageRect.height },
+        pdfContainerRect: { top: pdfContainerRect.top, left: pdfContainerRect.left },
+        relativeTop,
+        relativeLeft,
+        canvasWidth: width,
+        canvasHeight: height
+    });
+
+    annotationCanvas.width = width;
+    annotationCanvas.height = height;
+    annotationCanvas.style.width = width + 'px';
+    annotationCanvas.style.height = height + 'px';
+    annotationCanvas.style.position = 'absolute';
+    annotationCanvas.style.top = relativeTop + 'px';
+    annotationCanvas.style.left = relativeLeft + 'px';
+    annotationCanvas.style.zIndex = '5'; // Above PDF but below text overlay
+    annotationCanvas.style.pointerEvents = currentTool === 'draw' || currentTool === 'erase' ? 'auto' : 'none';
+    
+    // Update text overlay position to match PDF page exactly
+    // Position relative to pdfContainer (its parent)
+    textOverlay.style.width = width + 'px';
+    textOverlay.style.height = height + 'px';
+    textOverlay.style.position = 'absolute';
+    textOverlay.style.top = relativeTop + 'px';
+    textOverlay.style.left = relativeLeft + 'px';
+    textOverlay.style.margin = '0';
+    textOverlay.style.padding = '0';
+    textOverlay.style.zIndex = '10';
+    
+    console.log('Text overlay positioned at:', {
+        top: textOverlay.style.top,
+        left: textOverlay.style.left,
+        width: textOverlay.style.width,
+        height: textOverlay.style.height,
+        computedTop: window.getComputedStyle(textOverlay).top,
+        computedLeft: window.getComputedStyle(textOverlay).left
+    });
+    
+    // Zoom is disabled - text positions remain fixed
+}
+
+function updatePageInfo() {
+    pageInfo.textContent = `Page ${currentPage} of ${totalPages}`;
+    prevPageBtn.disabled = currentPage === 1;
+    nextPageBtn.disabled = currentPage === totalPages;
+}
+
+function setTool(tool) {
+    currentTool = tool;
+    
+    // Update button states
+    [textToolBtn, highlightToolBtn, drawToolBtn, eraseToolBtn].forEach(btn => {
+        btn.classList.remove('active');
+    });
+    
+    if (tool === 'text') textToolBtn.classList.add('active');
+    if (tool === 'highlight') highlightToolBtn.classList.add('active');
+    if (tool === 'draw') drawToolBtn.classList.add('active');
+    if (tool === 'erase') eraseToolBtn.classList.add('active');
+    
+    // Zoom functionality removed
+
+    // Update canvas pointer events
+    if (pdfDoc) {
+        const pdfPage = document.querySelector('.pdf-page');
+        if (pdfPage) {
+            annotationCanvas.style.pointerEvents = (tool === 'draw' || tool === 'erase') ? 'auto' : 'none';
+            // Enable text overlay interaction when text tool is selected
+            textOverlay.style.pointerEvents = (tool === 'text') ? 'auto' : 'none';
+            
+            // Add/remove class to show text items when text tool is active
+            if (tool === 'text') {
+                textOverlay.classList.add('text-tool-active');
+            } else {
+                textOverlay.classList.remove('text-tool-active');
+            }
+        }
+    }
+}
+
+// Drawing functionality
+annotationCanvas.addEventListener('mousedown', (e) => {
+    if (currentTool === 'draw' || currentTool === 'erase') {
+        isDrawing = true;
+        const rect = annotationCanvas.getBoundingClientRect();
+        lastX = e.clientX - rect.left;
+        lastY = e.clientY - rect.top;
+    }
+});
+
+annotationCanvas.addEventListener('mousemove', (e) => {
+    if (!isDrawing) return;
+    
+    const rect = annotationCanvas.getBoundingClientRect();
+    const currentX = e.clientX - rect.left;
+    const currentY = e.clientY - rect.top;
+
+    if (currentTool === 'draw') {
+        ctx.beginPath();
+        ctx.moveTo(lastX, lastY);
+        ctx.lineTo(currentX, currentY);
+        ctx.strokeStyle = colorPicker.value;
+        ctx.lineWidth = strokeWidth.value;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+    } else if (currentTool === 'erase') {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.beginPath();
+        ctx.arc(currentX, currentY, parseInt(strokeWidth.value) * 2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalCompositeOperation = 'source-over';
+    }
+
+    lastX = currentX;
+    lastY = currentY;
+});
+
+annotationCanvas.addEventListener('mouseup', () => {
+    isDrawing = false;
+});
+
+annotationCanvas.addEventListener('mouseleave', () => {
+    isDrawing = false;
+});
+
+// Text annotation
+function addTextAnnotation(text) {
+    if (!pdfDoc) return;
+    
+    const pdfPage = document.querySelector('.pdf-page');
+    if (!pdfPage) return;
+    
+    // Use font size from input control, or detected properties, or defaults
+    const fontSize = parseFloat(newTextFontSize.value) || newTextProperties?.fontSize || 16;
+    const fontName = newTextProperties?.fontName || 'Helvetica';
+    const textColor = newTextProperties?.textColor || { r: 0, g: 0, b: 0 };
+    const fontFamily = newTextProperties?.fontFamily || 'normal';
+    
+    // Convert color object to CSS color string
+    const colorStr = `rgb(${Math.round((textColor.r || 0) * 255)}, ${Math.round((textColor.g || 0) * 255)}, ${Math.round((textColor.b || 0) * 255)})`;
+    
+    // Handle multi-line text - split by line breaks
+    const lines = text.split('\n');
+    const lineHeight = fontSize * 1.2; // Line height with spacing
+    const maxLineWidth = Math.max(...lines.map(line => line.length * fontSize * 0.6), 100);
+    const totalHeight = lines.length * lineHeight;
+    
+    // Create text item object for saving
+    const textItem = {
+        text: text,
+        lines: lines, // Store lines separately for rendering
+        x: newTextClickPosition?.x || (pdfPage.width / 2),
+        y: newTextClickPosition?.y || (pdfPage.height / 2),
+        width: maxLineWidth, // Use max line width
+        height: totalHeight, // Total height for all lines
+        fontSize: fontSize,
+        lineHeight: lineHeight,
+        fontName: fontName,
+        fontFamily: fontFamily,
+        textColor: textColor,
+        rotation: 0,
+        originalIndex: -1, // New text doesn't have an original index
+        originalPdfY: 0,
+        originalViewport: currentViewport ? { width: currentViewport.width, height: currentViewport.height } : { width: pdfPage.width, height: pdfPage.height }
+    };
+    
+    // Store as a new text item for this page
+    if (!textItems[currentPage]) {
+        textItems[currentPage] = [];
+    }
+    textItems[currentPage].push(textItem);
+    
+    // Create visual element
+    createTextItemElement(textItem, currentPage);
+    
+    // Also store as an edit (new text addition)
+    if (!textEdits[currentPage]) {
+        textEdits[currentPage] = [];
+    }
+    
+    // For new text, we'll mark it as an addition (originalText is empty)
+    const newEdit = {
+        originalText: '', // Empty for new text
+        newText: text,
+        x: textItem.x,
+        y: textItem.y,
+        width: textItem.width,
+        height: textItem.height,
+        fontSize: fontSize,
+        fontName: fontName,
+        fontFamily: fontFamily,
+        textColor: textColor,
+        rotation: 0,
+        originalIndex: -1
+    };
+    textEdits[currentPage].push(newEdit);
+    
+    console.log('Added new text with properties:', {
+        fontName,
+        fontSize,
+        color: colorStr,
+        position: { x: textItem.x, y: textItem.y }
+    });
+    
+    // Clear stored properties
+    newTextProperties = null;
+    newTextClickPosition = null;
+}
+
+function makeDraggable(element) {
+    let isDragging = false;
+    let currentX;
+    let currentY;
+    let initialX;
+    let initialY;
+
+    element.addEventListener('mousedown', (e) => {
+        isDragging = true;
+        initialX = e.clientX - element.offsetLeft;
+        initialY = e.clientY - element.offsetTop;
+    });
+
+    document.addEventListener('mousemove', (e) => {
+        if (isDragging) {
+            e.preventDefault();
+            currentX = e.clientX - initialX;
+            currentY = e.clientY - initialY;
+            element.style.left = currentX + 'px';
+            element.style.top = currentY + 'px';
+        }
+    });
+
+    document.addEventListener('mouseup', () => {
+        isDragging = false;
+    });
+}
+
+function redrawAnnotations() {
+    // Clear and redraw annotations for current page
+    // Note: We'll redraw white rectangles for edited text after clearing
+    ctx.clearRect(0, 0, annotationCanvas.width, annotationCanvas.height);
+    // In a full implementation, you'd restore saved annotations for this page
+}
+
+// Hide original PDF text for edited items by drawing white rectangles
+function hideOriginalTextForEdits(pageNum, viewport) {
+    if (!textEdits[pageNum] || textEdits[pageNum].length === 0) {
+        return; // No edits for this page
+    }
+    
+    // Ensure canvas is ready
+    if (!annotationCanvas || annotationCanvas.width === 0 || annotationCanvas.height === 0) {
+        console.warn('Annotation canvas not ready for hiding original text');
+        return;
+    }
+    
+    const annotationCtx = annotationCanvas.getContext('2d');
+    
+    textEdits[pageNum].forEach(edit => {
+        // Only hide original text if this is an edit (not new text)
+        if (edit.originalIndex !== -1 && edit.originalText) {
+            // Draw white rectangle to cover original text
+            // Coordinates are in viewport space (same as text overlay)
+            annotationCtx.save();
+            annotationCtx.fillStyle = 'white';
+            annotationCtx.globalCompositeOperation = 'source-over';
+            
+            // Calculate width to cover both original and new text (whichever is larger)
+            const originalWidth = edit.originalText.length * edit.fontSize * 0.6;
+            const newWidth = edit.width || (edit.newText.length * edit.fontSize * 0.6);
+            const coverWidth = Math.max(originalWidth, newWidth);
+            
+            // Add padding to ensure full coverage
+            const padding = 3;
+            const rectX = edit.x - padding;
+            const rectY = edit.y - padding;
+            const rectWidth = coverWidth + (padding * 2);
+            const rectHeight = (edit.height || edit.fontSize * 1.2) + (padding * 2);
+            
+            // Draw white rectangle
+            annotationCtx.fillRect(rectX, rectY, rectWidth, rectHeight);
+            
+            console.log(`Hiding original text at: x=${rectX}, y=${rectY}, width=${rectWidth}, height=${rectHeight}`);
+            annotationCtx.restore();
+        }
+    });
+}
+
+async function savePdf(filePath) {
+    try {
+        if (!currentFilePath) {
+            alert('No PDF loaded');
+            return;
+        }
+        
+        // Check if PDFLib is available
+        if (typeof PDFLib === 'undefined') {
+            alert('PDF-lib library is not loaded. Please refresh the page and try again.');
+            return;
+        }
+        
+        // If pdfLibDoc is null, try to reload it
+        if (!pdfLibDoc) {
+            console.log('pdfLibDoc is null, attempting to reload...');
+            
+            // First check if PDFLib is available
+            if (typeof PDFLib === 'undefined') {
+                alert('PDF-lib library is not loaded.\n\nPlease:\n1. Check your internet connection\n2. Refresh the page (Cmd/Ctrl+R)\n3. Try opening the PDF again');
+                return;
+            }
+            
+            try {
+                const result = await ipcRenderer.invoke('read-file', currentFilePath);
+                if (result.success) {
+                    const { PDFDocument } = PDFLib;
+                    
+                    // Create a fresh copy to avoid detached ArrayBuffer issues
+                    const arrayBuffer = result.data;
+                    const pdfLibArrayBuffer = new ArrayBuffer(arrayBuffer.byteLength);
+                    const sourceView = new Uint8Array(arrayBuffer);
+                    const targetView = new Uint8Array(pdfLibArrayBuffer);
+                    targetView.set(sourceView);
+                    
+                    console.log('Reloading PDF with pdf-lib, arrayBuffer size:', pdfLibArrayBuffer.byteLength);
+                    pdfLibDoc = await PDFDocument.load(pdfLibArrayBuffer);
+                    console.log('✓ Successfully reloaded PDF with pdf-lib');
+                } else {
+                    alert('Could not reload PDF for editing: ' + result.error);
+                    return;
+                }
+            } catch (reloadError) {
+                console.error('✗ Error reloading PDF:', reloadError);
+                alert('PDF editing not available.\n\nError: ' + (reloadError.message || 'Unknown error') + '\n\nPlease try:\n1. Closing and reopening the PDF\n2. Refreshing the page\n3. Checking your internet connection');
+                return;
+            }
+        }
+
+        console.log('Saving PDF with edits:', textEdits);
+        
+        // Check if there are any edits
+        const hasEdits = Object.keys(textEdits).length > 0;
+        if (!hasEdits) {
+            console.log('No text edits to apply');
+            // Still save the PDF even if no edits
+        }
+
+        // Apply text edits to PDF
+        const pages = pdfLibDoc.getPages();
+        
+        for (const pageNum in textEdits) {
+            const pageIndex = parseInt(pageNum) - 1; // Convert to 0-based index
+            console.log(`Processing edits for page ${pageNum} (index ${pageIndex})`);
+            
+            if (pageIndex >= 0 && pageIndex < pages.length) {
+                const page = pages[pageIndex];
+                const edits = textEdits[pageNum];
+                
+                console.log(`Found ${edits.length} edits for page ${pageNum}`);
+                
+                // Get page dimensions
+                const { width, height } = page.getSize();
+                console.log(`Page ${pageNum} dimensions: ${width} x ${height}`);
+                
+                // For each text edit, we need to remove the old text and add new text
+                // Note: pdf-lib doesn't directly support text replacement, so we'll overlay new text
+                // This is a simplified approach - for production, you'd need more sophisticated text replacement
+                
+                for (const edit of edits) {
+                    console.log('Applying edit:', edit);
+                    try {
+                        // Get the original page viewport to calculate proper coordinates
+                        const pdfPage = await pdfDoc.getPage(parseInt(pageNum));
+                        const viewport = pdfPage.getViewport({ scale: 1.0 });
+                        
+                        console.log(`Viewport for page ${pageNum}: ${viewport.width} x ${viewport.height}`);
+                        console.log(`Edit coordinates: x=${edit.x}, y=${edit.y}, fontSize=${edit.fontSize}`);
+                        
+                        // Convert viewport coordinates back to PDF coordinates
+                        // edit.y is in viewport coordinates (top-left origin, adjusted for baseline)
+                        // PDF coordinates have origin at bottom-left
+                        // We need to account for the fact that edit.y was already adjusted: y - height
+                        // So the actual text baseline in viewport is: edit.y + edit.height
+                        const viewportTextBottom = edit.y + edit.height;
+                        const pdfY = viewport.height - viewportTextBottom;
+                        
+                        console.log(`Converted to PDF coordinates: x=${edit.x}, y=${pdfY}`);
+                        
+                        // Only erase old text if this is an edit (not a new text addition)
+                        const isNewText = !edit.originalText || edit.originalText.trim() === '';
+                        
+                        if (!isNewText) {
+                            // Calculate width for erasing old text
+                            const charWidth = edit.fontSize * 0.6;
+                            const eraseWidth = Math.max(
+                                edit.originalText.length * charWidth,
+                                edit.newText.length * charWidth,
+                                edit.fontSize * 2
+                            );
+                            
+                            console.log(`Drawing erase rectangle: x=${edit.x}, y=${pdfY}, width=${eraseWidth}, height=${edit.fontSize * 1.3}`);
+                            
+                            // Draw white rectangle to "erase" old text
+                            page.drawRectangle({
+                                x: edit.x,
+                                y: pdfY - (edit.fontSize * 0.1), // Slight adjustment
+                                width: eraseWidth,
+                                height: edit.fontSize * 1.4,
+                                color: { r: 1, g: 1, b: 1 }, // White
+                                opacity: 1
+                            });
+                        }
+                        
+                        // Parse text color
+                        let textColor = { r: 0, g: 0, b: 0 }; // Default black
+                        if (edit.textColor) {
+                            if (typeof edit.textColor === 'object') {
+                                textColor = edit.textColor;
+                            } else if (typeof edit.textColor === 'string') {
+                                // Parse RGB string like "rgb(0,0,0)"
+                                const match = edit.textColor.match(/rgb\((\d+),(\d+),(\d+)\)/);
+                                if (match) {
+                                    textColor = {
+                                        r: parseInt(match[1]) / 255,
+                                        g: parseInt(match[2]) / 255,
+                                        b: parseInt(match[3]) / 255
+                                    };
+                                }
+                            }
+                        }
+                        
+                        // Prepare text options with font properties
+                        const textOptions = {
+                            x: edit.x,
+                            y: pdfY + (edit.fontSize * 0.1), // Slight adjustment for baseline
+                            size: edit.fontSize,
+                            color: textColor,
+                        };
+                        
+                        console.log(`Drawing text "${edit.newText}" at: x=${textOptions.x}, y=${textOptions.y}, size=${textOptions.size}`);
+                        
+                        // Try to use the original font if available
+                        if (edit.fontName) {
+                            try {
+                                // pdf-lib font handling
+                                const fontName = edit.fontName;
+                                if (fontName.includes('Helvetica')) {
+                                    textOptions.font = await pdfLibDoc.embedFont('Helvetica');
+                                } else if (fontName.includes('Times')) {
+                                    textOptions.font = await pdfLibDoc.embedFont('Times-Roman');
+                                } else if (fontName.includes('Courier')) {
+                                    textOptions.font = await pdfLibDoc.embedFont('Courier');
+                                }
+                                
+                                // Handle bold/italic
+                                if (edit.fontFamily === 'bold' && fontName.includes('Helvetica')) {
+                                    textOptions.font = await pdfLibDoc.embedFont('Helvetica-Bold');
+                                } else if (edit.fontFamily === 'italic' && fontName.includes('Helvetica')) {
+                                    textOptions.font = await pdfLibDoc.embedFont('Helvetica-Oblique');
+                                }
+                            } catch (fontError) {
+                                console.warn('Could not embed font, using default:', fontError);
+                            }
+                        }
+                        
+                        // Apply rotation if any
+                        if (edit.rotation && Math.abs(edit.rotation) > 0.1) {
+                            // pdf-lib handles rotation through the transform matrix
+                            // For now, we'll add text without rotation (can be enhanced later)
+                        }
+                        
+                        // Handle multi-line text
+                        const textLines = edit.newText.split('\n');
+                        const lineHeight = edit.fontSize * 1.2;
+                        
+                        if (textLines.length > 1) {
+                            // Draw each line separately
+                            textLines.forEach((line, lineIndex) => {
+                                if (line.trim() !== '') { // Skip empty lines
+                                    const lineY = textOptions.y - (lineIndex * lineHeight);
+                                    page.drawText(line, {
+                                        ...textOptions,
+                                        y: lineY
+                                    });
+                                }
+                            });
+                        } else {
+                            // Single line text
+                            page.drawText(edit.newText, textOptions);
+                        }
+                        
+                        console.log(`Successfully applied edit for "${edit.originalText}" -> "${edit.newText}"`);
+                    } catch (editError) {
+                        console.error('Error applying text edit:', editError, edit);
+                        // Continue with next edit
+                    }
+                }
+            } else {
+                console.warn(`Page index ${pageIndex} is out of range. Total pages: ${pages.length}`);
+            }
+        }
+        
+        console.log('All edits applied, saving PDF...');
+        
+        // Save the modified PDF
+        const pdfBytes = await pdfLibDoc.save();
+        const saveResult = await ipcRenderer.invoke('write-file', filePath, pdfBytes);
+        
+        if (saveResult.success) {
+            // Show success message
+            const successMsg = `PDF saved successfully!${hasEdits ? ` Applied ${Object.keys(textEdits).reduce((sum, p) => sum + textEdits[p].length, 0)} text edits.` : ''}`;
+            alert(successMsg);
+            currentFilePath = filePath;
+            
+            // Reload the PDF to show changes
+            console.log('Reloading PDF to show changes...');
+            await loadPdf(filePath);
+        } else {
+            alert('Error saving PDF: ' + saveResult.error);
+        }
+    } catch (error) {
+        alert('Error saving PDF: ' + error.message);
+        console.error(error);
+    }
+}
+
+// Keyboard shortcuts
+document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey) {
+        if (e.key === 'o') {
+            e.preventDefault();
+            openBtn.click();
+        } else if (e.key === 's') {
+            e.preventDefault();
+            if (e.shiftKey) {
+                saveAsBtn.click();
+            } else {
+                saveBtn.click();
+            }
+        }
+    } else if (e.key === 'ArrowLeft' && currentPage > 1) {
+        prevPageBtn.click();
+    } else if (e.key === 'ArrowRight' && currentPage < totalPages) {
+        nextPageBtn.click();
+    }
+});
+
+// Update overlay positions on scroll and resize
+let positionUpdateTimeout;
+function schedulePositionUpdate() {
+    clearTimeout(positionUpdateTimeout);
+    positionUpdateTimeout = setTimeout(() => {
+        const pdfPage = document.querySelector('.pdf-page');
+        if (pdfPage && pdfDoc) {
+            const viewport = pdfPage.viewport || { width: pdfPage.width, height: pdfPage.height };
+            updateAnnotationCanvas(viewport.width || pdfPage.width, viewport.height || pdfPage.height);
+        }
+    }, 50);
+}
+
+pdfContainer.addEventListener('scroll', schedulePositionUpdate);
+window.addEventListener('resize', schedulePositionUpdate);
+
+// Extract text from PDF page and create editable text items
+async function extractAndDisplayText(page, pageNum, viewport) {
+    try {
+        const textContent = await page.getTextContent();
+        
+        // Store text items for this page
+        // Don't clear if we have edits - we'll merge them
+        const hasEdits = textEdits[pageNum] && textEdits[pageNum].length > 0;
+        if (!textItems[pageNum]) {
+            textItems[pageNum] = [];
+        } else if (!hasEdits) {
+            // Only clear if there are no edits to preserve
+            textItems[pageNum] = [];
+        } else {
+            // Clear but we'll restore edits after extraction
+            textItems[pageNum] = [];
+        }
+        
+        if (!textContent || !textContent.items) {
+            console.warn('No text content found on page', pageNum);
+            return;
+        }
+        
+        let itemCount = 0;
+        
+        textContent.items.forEach((item, index) => {
+            try {
+                if (!item.str || item.str.trim() === '') return; // Skip empty items
+                
+                // Transform coordinates from PDF space to viewport space
+                const tx = item.transform;
+                if (!tx || !Array.isArray(tx) || tx.length < 6) {
+                    console.warn('Invalid transform for text item', index);
+                    return;
+                }
+                
+                // Transform coordinates from PDF space to viewport space
+                // The transform matrix: [a, b, c, d, e, f]
+                // where (e, f) is the translation (baseline position), and (a, d) are scale factors
+                const x = tx[4] || 0;
+                const pdfY = tx[5] || 0; // Y in PDF coordinates (bottom-left origin) - this is the baseline
+                
+                // Get font size from transform matrix
+                // tx[0] is horizontal scale, tx[3] is vertical scale (usually same)
+                const fontSize = Math.abs(tx[0]) || Math.abs(tx[3]) || 12;
+                
+                // Extract font information
+                const fontName = item.fontName || 'Helvetica';
+                const fontFamily = fontName.includes('Bold') ? 'bold' : 
+                                  fontName.includes('Italic') ? 'italic' : 'normal';
+                
+                // Try to extract color from item (if available)
+                let textColor = { r: 0, g: 0, b: 0 }; // Default black
+                if (item.color) {
+                    textColor = item.color;
+                }
+                
+                // Calculate accurate width based on actual text content
+                // Use item.width if available and seems reasonable, otherwise calculate
+                // For most fonts, character width is approximately 0.5-0.6 * fontSize
+                // But we should use the actual width from PDF.js if available
+                let width = item.width;
+                
+                // If width is not available or seems unreasonable, calculate it
+                if (!width || width <= 0 || width > viewport.width * 0.9) {
+                    // Calculate based on character count and font size
+                    // Different characters have different widths, but average is about 0.5-0.6 * fontSize
+                    const avgCharWidth = fontSize * 0.55; // Slightly more accurate average
+                    width = item.str.length * avgCharWidth;
+                }
+                
+                // Cap width to viewport width to prevent overflow
+                width = Math.min(width, viewport.width * 0.95);
+                
+                // The height should be the font size
+                const height = fontSize;
+                
+                // Calculate rotation if any
+                const rotation = Math.atan2(tx[1], tx[0]) * (180 / Math.PI);
+                
+                // Convert PDF Y to viewport Y (top-left origin)
+                // PDF coordinates: Y=0 at bottom, viewport: Y=0 at top
+                // The transform gives us the baseline position in PDF coordinates
+                const baselineY = viewport.height - pdfY;
+                
+                // Calculate text top position
+                // The baseline is where text sits - typically at about 80% from the top
+                // For most fonts, the baseline is at approximately 0.8 * fontSize from the top
+                // So: textTop = baselineY - (fontSize * 0.8)
+                // Adjusting to 0.82 for better alignment with actual text rendering
+                const textTop = baselineY - (fontSize * 0.82);
+                
+                // Store the baseline position for more accurate calculations
+                const textItem = {
+                    text: item.str,
+                    x: x,
+                    y: textTop, // Top position of text in viewport coordinates
+                    baselineY: baselineY, // Baseline position for reference
+                    width: width,
+                    height: height,
+                    fontSize: fontSize,
+                    fontName: fontName,
+                    fontFamily: fontFamily,
+                    textColor: textColor,
+                    rotation: rotation || 0,
+                    originalIndex: index,
+                    transform: tx, // Store original transform for reference
+                    dir: item.dir || 'ltr', // Text direction
+                    originalPdfY: pdfY, // Store original PDF Y for recalculation
+                    originalViewport: { width: viewport.width, height: viewport.height } // Store viewport for zoom recalculation
+                };
+                
+                textItems[pageNum].push(textItem);
+                itemCount++;
+            } catch (itemError) {
+                console.warn('Error processing text item', index, itemError);
+                // Continue with next item
+            }
+        });
+        
+        console.log(`Extracted ${itemCount} text items from page ${pageNum}`);
+        
+        // Apply edits to textItems BEFORE creating DOM elements
+        // This ensures edited text is shown instead of original
+        if (textEdits[pageNum] && textEdits[pageNum].length > 0) {
+            applyEditsToTextItems(pageNum);
+        }
+        
+        // Now create DOM elements for all text items (with edits applied)
+        textItems[pageNum].forEach(textItem => {
+            createTextItemElement(textItem, pageNum);
+        });
+        
+        console.log('Text overlay element:', textOverlay);
+        console.log('Text overlay children:', textOverlay.children.length);
+        
+        // Log first few text items for debugging
+        if (textItems[pageNum] && textItems[pageNum].length > 0) {
+            console.log('First text item sample:', {
+                text: textItems[pageNum][0].text,
+                x: textItems[pageNum][0].x,
+                y: textItems[pageNum][0].y,
+                width: textItems[pageNum][0].width,
+                height: textItems[pageNum][0].height
+            });
+        }
+        
+        // Force visibility
+        textOverlay.style.display = 'block';
+        textOverlay.style.visibility = 'visible';
+        textOverlay.style.opacity = '1';
+        
+        // Ensure all text items are visible
+        const textItemElements = textOverlay.querySelectorAll('.text-item');
+        textItemElements.forEach((item, index) => {
+            console.log(`Text item ${index}:`, {
+                text: item.textContent,
+                left: item.style.left,
+                top: item.style.top,
+                width: item.style.width,
+                height: item.style.height,
+                display: window.getComputedStyle(item).display,
+                visibility: window.getComputedStyle(item).visibility,
+                opacity: window.getComputedStyle(item).opacity
+            });
+        });
+    } catch (error) {
+        console.error('Error extracting text:', error);
+        // Don't throw - allow PDF to render even if text extraction fails
+    }
+}
+
+// Create a DOM element for a text item
+function createTextItemElement(textItem, pageNum) {
+    const pdfPage = document.querySelector('.pdf-page');
+    if (!pdfPage) return;
+    
+    const textDiv = document.createElement('div');
+    textDiv.className = 'text-item';
+    textDiv.textContent = textItem.text;
+    textDiv.dataset.pageNum = pageNum;
+    textDiv.dataset.originalText = textItem.text;
+    textDiv.dataset.originalIndex = textItem.originalIndex;
+    textDiv.title = 'Click to edit text • Double-click for quick edit';
+    
+    // Store original coordinates for zoom recalculation
+    textDiv.dataset.originalX = textItem.x;
+    textDiv.dataset.originalY = textItem.y;
+    textDiv.dataset.originalPdfY = textItem.originalPdfY;
+    textDiv.dataset.originalViewportWidth = textItem.originalViewport.width;
+    textDiv.dataset.originalViewportHeight = textItem.originalViewport.height;
+    textDiv.dataset.originalFontSize = textItem.fontSize;
+    textDiv.dataset.originalWidth = textItem.width;
+    textDiv.dataset.originalHeight = textItem.height;
+    
+    // Position the text item relative to the text overlay (which is positioned over the PDF page)
+    // The coordinates are already in viewport space, so we can use them directly
+    textDiv.style.position = 'absolute';
+    textDiv.style.left = textItem.x + 'px';
+    textDiv.style.top = textItem.y + 'px';
+    // Use the actual calculated width, but ensure minimum for clickability
+    // Don't add extra width - use exactly what was calculated
+    textDiv.style.width = Math.max(textItem.width, 20) + 'px';
+    textDiv.style.height = Math.max(textItem.height, 14) + 'px'; // Minimum height
+    textDiv.style.fontSize = textItem.fontSize + 'px';
+    // For new text (originalIndex === -1), show actual text color, otherwise transparent
+    if (textItem.originalIndex === -1) {
+        // New text - show actual text color
+        const color = textItem.textColor;
+        if (color && typeof color === 'object') {
+            const r = Math.round((color.r || 0) * 255);
+            const g = Math.round((color.g || 0) * 255);
+            const b = Math.round((color.b || 0) * 255);
+            textDiv.style.color = `rgb(${r},${g},${b})`;
+        } else {
+            textDiv.style.color = '#000000'; // Default black
+        }
+        // Make background less prominent for new text
+        textDiv.style.background = 'rgba(255, 182, 193, 0.2)';
+    } else {
+        // Existing text - check if it's been edited
+        // If edited, show the text color; otherwise transparent
+        const isEdited = textEdits[pageNum]?.some(edit => 
+            edit.originalIndex === textItem.originalIndex
+        );
+        
+        if (isEdited) {
+            // Edited text - show actual text color so it's visible
+            const color = textItem.textColor;
+            if (color && typeof color === 'object') {
+                const r = Math.round((color.r || 0) * 255);
+                const g = Math.round((color.g || 0) * 255);
+                const b = Math.round((color.b || 0) * 255);
+                textDiv.style.color = `rgb(${r},${g},${b})`;
+            } else {
+                textDiv.style.color = '#000000'; // Default black
+            }
+        } else {
+            // Original text - transparent with highlight background
+            textDiv.style.color = 'transparent';
+        }
+    }
+    // Handle multi-line text - use lineHeight if available, otherwise calculate
+    const lineHeight = textItem.lineHeight || (textItem.fontSize * 1.2);
+    textDiv.style.lineHeight = lineHeight + 'px';
+    textDiv.style.verticalAlign = 'top'; // Align to top
+    textDiv.style.boxSizing = 'border-box'; // Include border in size calculation
+    textDiv.style.margin = '0'; // Remove any margins
+    textDiv.style.padding = '0'; // No padding to avoid offset
+    textDiv.style.display = 'block'; // Ensure it's displayed
+    textDiv.style.visibility = 'visible'; // Ensure it's visible
+    textDiv.style.overflow = 'visible'; // Allow content to be visible
+    // Allow line breaks and wrapping for multi-line text
+    textDiv.style.whiteSpace = 'pre-wrap'; // Preserve line breaks and wrap text
+    textDiv.style.wordWrap = 'break-word'; // Break long words if needed
+    textDiv.style.pointerEvents = 'auto'; // Ensure clicks work
+    
+    // Apply font properties
+    textDiv.style.fontFamily = textItem.fontName || 'sans-serif';
+    if (textItem.fontFamily === 'bold') {
+        textDiv.style.fontWeight = 'bold';
+    } else if (textItem.fontFamily === 'italic') {
+        textDiv.style.fontStyle = 'italic';
+    }
+    
+    // Apply text color (for visual reference, though text is transparent)
+    const color = textItem.textColor;
+    if (color && typeof color === 'object') {
+        const r = Math.round((color.r || 0) * 255);
+        const g = Math.round((color.g || 0) * 255);
+        const b = Math.round((color.b || 0) * 255);
+        textDiv.dataset.textColor = `rgb(${r},${g},${b})`;
+    }
+    
+    // Apply rotation if any
+    if (textItem.rotation && Math.abs(textItem.rotation) > 0.1) {
+        textDiv.style.transform = `rotate(${textItem.rotation}deg)`;
+        textDiv.style.transformOrigin = 'top left';
+    }
+    
+    // Store all font properties for saving
+    textDiv.dataset.fontName = textItem.fontName;
+    textDiv.dataset.fontSize = textItem.fontSize;
+    textDiv.dataset.fontFamily = textItem.fontFamily;
+    textDiv.dataset.textColor = textDiv.dataset.textColor || 'rgb(0,0,0)';
+    textDiv.dataset.rotation = textItem.rotation || 0;
+    
+    // Add drag functionality for text items
+    let isDragging = false;
+    let hasMoved = false;
+    let dragStartX = 0;
+    let dragStartY = 0;
+    let initialLeft = 0;
+    let initialTop = 0;
+    
+    textDiv.addEventListener('mousedown', (e) => {
+        // Only allow dragging when text tool is active
+        if (currentTool === 'text') {
+            hasMoved = false;
+            dragStartX = e.clientX;
+            dragStartY = e.clientY;
+            initialLeft = parseFloat(textDiv.style.left) || 0;
+            initialTop = parseFloat(textDiv.style.top) || 0;
+            
+            const handleMouseMove = (moveEvent) => {
+                const deltaX = Math.abs(moveEvent.clientX - dragStartX);
+                const deltaY = Math.abs(moveEvent.clientY - dragStartY);
+                
+                // If moved more than 3px, start dragging
+                if (deltaX > 3 || deltaY > 3) {
+                    if (!isDragging) {
+                        isDragging = true;
+                        hasMoved = true;
+                        textDiv.style.cursor = 'grabbing';
+                        textDiv.style.zIndex = '1000'; // Bring to front while dragging
+                        textDiv.classList.add('dragging');
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
+                    
+                    // Calculate new position
+                    const currentDeltaX = moveEvent.clientX - dragStartX;
+                    const currentDeltaY = moveEvent.clientY - dragStartY;
+                    
+                    const newLeft = initialLeft + currentDeltaX;
+                    const newTop = initialTop + currentDeltaY;
+                    
+                    // Constrain to text overlay bounds
+                    const textOverlayRect = textOverlay.getBoundingClientRect();
+                    const minX = 0;
+                    const minY = 0;
+                    const maxX = textOverlayRect.width - parseFloat(textDiv.style.width);
+                    const maxY = textOverlayRect.height - parseFloat(textDiv.style.height);
+                    
+                    const constrainedX = Math.max(minX, Math.min(maxX, newLeft));
+                    const constrainedY = Math.max(minY, Math.min(maxY, newTop));
+                    
+                    textDiv.style.left = constrainedX + 'px';
+                    textDiv.style.top = constrainedY + 'px';
+                    
+                    moveEvent.preventDefault();
+                }
+            };
+            
+            const handleMouseUp = (upEvent) => {
+                document.removeEventListener('mousemove', handleMouseMove);
+                document.removeEventListener('mouseup', handleMouseUp);
+                
+                if (isDragging) {
+                    // End of drag
+                    isDragging = false;
+                    textDiv.classList.remove('dragging');
+                    textDiv.style.cursor = textItem.originalIndex === -1 ? 'grab' : 'text';
+                    textDiv.style.zIndex = '5';
+                    
+                    // Update stored position
+                    const newX = parseFloat(textDiv.style.left);
+                    const newY = parseFloat(textDiv.style.top);
+                    
+                    // Update text item position
+                    textItem.x = newX;
+                    textItem.y = newY;
+                    textDiv.dataset.originalX = newX;
+                    textDiv.dataset.originalY = newY;
+                    
+                    // Update edit position if it exists
+                    if (textEdits[pageNum]) {
+                        const edit = textEdits[pageNum].find(ed => 
+                            (ed.originalIndex === textItem.originalIndex && textItem.originalIndex !== -1) ||
+                            (Math.abs(ed.x - initialLeft) < 1 && Math.abs(ed.y - initialTop) < 1 && textItem.originalIndex === -1)
+                        );
+                        if (edit) {
+                            edit.x = newX;
+                            edit.y = newY;
+                            console.log('Updated text position:', { x: newX, y: newY });
+                        }
+                    }
+                    
+                    upEvent.preventDefault();
+                    upEvent.stopPropagation();
+                } else if (!hasMoved) {
+                    // It was just a click, open editor
+                    upEvent.stopPropagation();
+                    if (currentTool === 'text') {
+                        openTextEditor(textDiv, textItem, pageNum);
+                    }
+                }
+            };
+            
+            document.addEventListener('mousemove', handleMouseMove);
+            document.addEventListener('mouseup', handleMouseUp);
+        }
+    });
+    
+    // Add double-click handler for quick edit
+    textDiv.addEventListener('dblclick', (e) => {
+        e.stopPropagation();
+        if (!isDragging) {
+            setTool('text');
+            openTextEditor(textDiv, textItem, pageNum);
+        }
+    });
+    
+    // Add visual feedback for draggable text
+    if (textItem.originalIndex === -1) {
+        textDiv.style.cursor = 'grab';
+        textDiv.title = 'Click to edit • Drag to move';
+    } else {
+        textDiv.title = 'Click to edit text • Double-click for quick edit • Drag to move';
+    }
+    
+    textOverlay.appendChild(textDiv);
+}
+
+// Open text editor for existing text
+function openTextEditor(textDiv, textItem, pageNum) {
+    // Ensure we're using the current text from the DOM element (which might be edited)
+    // or from the textItem (which should be up-to-date)
+    const currentText = textDiv.textContent || textItem.text;
+    
+    // Update textItem.text to match what's displayed (in case of mismatch)
+    textItem.text = currentText;
+    
+    currentEditingTextItem = { textDiv, textItem, pageNum };
+    textModalTitle.textContent = '✨ Edit Text';
+    textInput.value = currentText;
+    textAddBtn.textContent = '💕 Save';
+    textModal.classList.add('show');
+    textInput.focus();
+    textInput.select();
+    
+    // Highlight the text item being edited
+    textDiv.classList.add('editing');
+    
+    // Ensure the text item is visible (not hidden)
+    textDiv.style.display = 'block';
+    textDiv.style.visibility = 'visible';
+    textDiv.style.opacity = '1';
+    
+    // Show font info in placeholder
+    const fontInfo = `Font: ${textItem.fontName}, Size: ${Math.round(textItem.fontSize)}pt`;
+    textInput.placeholder = `Edit text (${fontInfo})...`;
+}
+
+// Edit existing text item
+function editTextItem(editInfo, newText) {
+    const { textDiv, textItem, pageNum } = editInfo;
+    
+    // Always store the edit, even if text is the same (in case user wants to revert)
+    // Store the edit
+    if (!textEdits[pageNum]) {
+        textEdits[pageNum] = [];
+    }
+    
+    // Check if edit already exists for this item
+    const existingEdit = textEdits[pageNum].find(e => 
+        e.originalIndex === textItem.originalIndex && 
+        Math.abs(e.x - textItem.x) < 1 && // Allow small floating point differences
+        Math.abs(e.y - textItem.y) < 1
+    );
+    
+    // Handle multi-line text
+    const lines = newText.split('\n');
+    const lineHeight = textItem.fontSize * 1.2;
+    const maxLineWidth = Math.max(...lines.map(line => line.length * textItem.fontSize * 0.6), textItem.width);
+    const totalHeight = lines.length * lineHeight;
+    
+    if (existingEdit) {
+        existingEdit.newText = newText;
+        existingEdit.lines = lines;
+        existingEdit.height = totalHeight;
+        existingEdit.width = maxLineWidth;
+        existingEdit.lineHeight = lineHeight;
+        console.log('Updated existing edit:', existingEdit);
+    } else {
+        const newEdit = {
+            originalText: textItem.text,
+            newText: newText,
+            lines: lines,
+            x: textItem.x,
+            y: textItem.y,
+            width: maxLineWidth,
+            height: totalHeight,
+            fontSize: textItem.fontSize,
+            lineHeight: lineHeight,
+            fontName: textItem.fontName,
+            fontFamily: textItem.fontFamily,
+            textColor: textItem.textColor,
+            rotation: textItem.rotation || 0,
+            originalIndex: textItem.originalIndex
+        };
+        textEdits[pageNum].push(newEdit);
+        console.log('Added new edit for page', pageNum, ':', newEdit);
+    }
+    
+    // Update text item properties
+    textItem.text = newText;
+    textItem.lines = lines;
+    textItem.height = totalHeight;
+    textItem.width = maxLineWidth;
+    textItem.lineHeight = lineHeight;
+    
+    // Update the display immediately so user sees the change
+    textDiv.textContent = newText;
+    textDiv.style.height = totalHeight + 'px';
+    textDiv.style.width = maxLineWidth + 'px';
+    textDiv.style.lineHeight = lineHeight + 'px';
+    textDiv.dataset.originalText = newText; // Update for reference
+    
+    // Visual feedback - show the edited text with a highlight
+    textDiv.style.border = '2px solid #ff6b9d';
+    textDiv.style.boxShadow = '0 0 10px rgba(255, 107, 157, 0.5)';
+    textDiv.style.background = 'rgba(255, 182, 193, 0.3)';
+    
+    // Hide original text by drawing white rectangle on annotation canvas
+    // This will be redrawn when the page is rendered, but also do it now
+    if (currentViewport) {
+        setTimeout(() => {
+            hideOriginalTextForEdits(pageNum, currentViewport);
+        }, 50);
+    }
+    
+    console.log('Total edits for page', pageNum, ':', textEdits[pageNum].length);
+    console.log('Text updated in display:', newText);
+}
+
+// Apply edits to textItems data structure (before DOM creation)
+function applyEditsToTextItems(pageNum) {
+    if (!textEdits[pageNum] || textEdits[pageNum].length === 0) {
+        return;
+    }
+    
+    console.log(`Applying ${textEdits[pageNum].length} edits to textItems for page ${pageNum}`);
+    
+    textEdits[pageNum].forEach(edit => {
+        if (edit.originalIndex === -1) {
+            // New text - add to textItems
+            if (!textItems[pageNum]) {
+                textItems[pageNum] = [];
+            }
+            
+            const exists = textItems[pageNum].some(item => 
+                item.originalIndex === -1 && 
+                Math.abs(item.x - edit.x) < 5 && 
+                Math.abs(item.y - edit.y) < 5
+            );
+            
+            if (!exists) {
+                const newTextItem = {
+                    text: edit.newText,
+                    lines: edit.lines || edit.newText.split('\n'),
+                    x: edit.x,
+                    y: edit.y,
+                    width: edit.width,
+                    height: edit.height,
+                    fontSize: edit.fontSize,
+                    lineHeight: edit.lineHeight || (edit.fontSize * 1.2),
+                    fontName: edit.fontName,
+                    fontFamily: edit.fontFamily,
+                    textColor: edit.textColor,
+                    rotation: edit.rotation || 0,
+                    originalIndex: -1,
+                    originalPdfY: 0,
+                    originalViewport: currentViewport ? { width: currentViewport.width, height: currentViewport.height } : { width: 0, height: 0 }
+                };
+                textItems[pageNum].push(newTextItem);
+            }
+        } else {
+            // Edit existing text - find and update textItem
+            let textItem = textItems[pageNum]?.find(item => 
+                item.originalIndex === edit.originalIndex
+            );
+            
+            // If not found by index, try matching by original text and position
+            if (!textItem && edit.originalText) {
+                textItem = textItems[pageNum]?.find(item => 
+                    item.text === edit.originalText &&
+                    Math.abs(item.x - edit.x) < 10 &&
+                    Math.abs(item.y - edit.y) < 10
+                );
+            }
+            
+            if (textItem) {
+                // Update the text item with edited content
+                textItem.text = edit.newText;
+                textItem.lines = edit.lines || edit.newText.split('\n');
+                textItem.height = edit.height;
+                textItem.width = edit.width;
+                textItem.lineHeight = edit.lineHeight || (edit.fontSize * 1.2);
+                // Update position if it was changed (e.g., by dragging)
+                if (edit.x !== undefined && edit.y !== undefined) {
+                    textItem.x = edit.x;
+                    textItem.y = edit.y;
+                }
+                console.log('Updated textItem:', edit.originalText, '->', edit.newText);
+            } else {
+                console.warn('Could not find textItem for edit:', edit);
+            }
+        }
+    });
+}
+
+// Apply stored edits to a page after rendering (updates DOM elements)
+function applyEditsToPage(pageNum) {
+    if (!textEdits[pageNum] || textEdits[pageNum].length === 0) {
+        return; // No edits for this page
+    }
+    
+    console.log(`Applying ${textEdits[pageNum].length} edits to page ${pageNum}`);
+    
+    // Apply edits to existing text items and restore new text
+    textEdits[pageNum].forEach(edit => {
+        if (edit.originalIndex === -1) {
+            // This is new text - create it
+            const newTextItem = {
+                text: edit.newText,
+                lines: edit.lines || edit.newText.split('\n'),
+                x: edit.x,
+                y: edit.y,
+                width: edit.width,
+                height: edit.height,
+                fontSize: edit.fontSize,
+                lineHeight: edit.lineHeight || (edit.fontSize * 1.2),
+                fontName: edit.fontName,
+                fontFamily: edit.fontFamily,
+                textColor: edit.textColor,
+                rotation: edit.rotation || 0,
+                originalIndex: -1,
+                originalPdfY: 0,
+                originalViewport: currentViewport ? { width: currentViewport.width, height: currentViewport.height } : { width: 0, height: 0 }
+            };
+            
+            // Add to textItems if not already there
+            if (!textItems[pageNum]) {
+                textItems[pageNum] = [];
+            }
+            
+            // Check if this new text item already exists (by position)
+            const exists = textItems[pageNum].some(item => 
+                item.originalIndex === -1 && 
+                Math.abs(item.x - edit.x) < 5 && 
+                Math.abs(item.y - edit.y) < 5
+            );
+            
+            // Also check DOM
+            const allTextDivs = textOverlay.querySelectorAll(`[data-page-num="${pageNum}"]`);
+            const existsInDOM = Array.from(allTextDivs).some(div => 
+                div.dataset.originalIndex === '-1' &&
+                Math.abs(parseFloat(div.style.left) - edit.x) < 5 &&
+                Math.abs(parseFloat(div.style.top) - edit.y) < 5
+            );
+            
+            if (!exists && !existsInDOM) {
+                textItems[pageNum].push(newTextItem);
+                createTextItemElement(newTextItem, pageNum);
+                console.log('Restored new text item:', newTextItem.text);
+            }
+        } else {
+            // This is an edit to existing text - find and update the text item
+            // Try to match by originalIndex first, then by original text and position
+            let textItem = textItems[pageNum]?.find(item => 
+                item.originalIndex === edit.originalIndex
+            );
+            
+            // If not found by index, try matching by original text and position
+            if (!textItem && edit.originalText) {
+                textItem = textItems[pageNum]?.find(item => 
+                    item.text === edit.originalText &&
+                    Math.abs(item.x - edit.x) < 10 &&
+                    Math.abs(item.y - edit.y) < 10
+                );
+            }
+            
+            if (textItem) {
+                // Text item was already updated by applyEditsToTextItems
+                // Just add visual feedback to DOM element
+                const textDivs = textOverlay.querySelectorAll(`[data-page-num="${pageNum}"]`);
+                const textDiv = Array.from(textDivs).find(div => 
+                    div.dataset.originalIndex === String(textItem.originalIndex)
+                );
+                
+                if (textDiv) {
+                    // Update position if it was changed (e.g., by dragging)
+                    if (edit.x !== undefined && edit.y !== undefined) {
+                        textDiv.style.left = edit.x + 'px';
+                        textDiv.style.top = edit.y + 'px';
+                        textDiv.dataset.originalX = edit.x;
+                        textDiv.dataset.originalY = edit.y;
+                        // Also update textItem position
+                        textItem.x = edit.x;
+                        textItem.y = edit.y;
+                    }
+                    
+                    // Ensure text content matches (should already be correct)
+                    if (textDiv.textContent !== edit.newText) {
+                        textDiv.textContent = edit.newText;
+                        textDiv.style.height = edit.height + 'px';
+                        textDiv.style.width = edit.width + 'px';
+                        textDiv.style.lineHeight = (edit.lineHeight || edit.fontSize * 1.2) + 'px';
+                        textDiv.dataset.originalText = edit.newText;
+                    }
+                    
+                    // Apply visual feedback
+                    textDiv.style.border = '2px solid #ff6b9d';
+                    textDiv.style.boxShadow = '0 0 10px rgba(255, 107, 157, 0.5)';
+                    textDiv.style.background = 'rgba(255, 182, 193, 0.3)';
+                    
+                    console.log('Applied visual feedback for edit:', edit.originalText, '->', edit.newText);
+                }
+            } else {
+                console.warn('Could not find text item for edit:', edit);
+            }
+        }
+    });
+    
+    console.log(`Applied edits to page ${pageNum}`);
+}
+
+// Find nearest text item to a click position and return its properties
+function findNearestTextProperties(clickX, clickY) {
+    if (!textItems[currentPage] || textItems[currentPage].length === 0) {
+        return null;
+    }
+    
+    let nearestItem = null;
+    let minDistance = Infinity;
+    
+    textItems[currentPage].forEach(item => {
+        // Calculate center of text item
+        const centerX = item.x + (item.width / 2);
+        const centerY = item.y + (item.height / 2);
+        
+        // Calculate distance from click to text center
+        const distance = Math.sqrt(
+            Math.pow(clickX - centerX, 2) + Math.pow(clickY - centerY, 2)
+        );
+        
+        if (distance < minDistance) {
+            minDistance = distance;
+            nearestItem = item;
+        }
+    });
+    
+    // Only return properties if we found a reasonably close text item (within 200px)
+    if (nearestItem && minDistance < 200) {
+        return {
+            fontName: nearestItem.fontName,
+            fontSize: nearestItem.fontSize,
+            fontFamily: nearestItem.fontFamily,
+            textColor: nearestItem.textColor
+        };
+    }
+    
+    return null;
+}
+
+// Click on PDF page to add new text
+pdfViewer.addEventListener('click', (e) => {
+    if (currentTool === 'text' && e.target.classList.contains('pdf-page') && !e.target.closest('.text-item')) {
+        // Get click position relative to text overlay
+        const textOverlayRect = textOverlay.getBoundingClientRect();
+        const clickX = e.clientX - textOverlayRect.left;
+        const clickY = e.clientY - textOverlayRect.top;
+        
+        // Find nearest text properties
+        newTextProperties = findNearestTextProperties(clickX, clickY);
+        
+        // Store click position for new text
+        newTextClickPosition = { x: clickX, y: clickY };
+        
+        textModalTitle.textContent = '✨ Add New Text';
+        currentEditingTextItem = null;
+        
+        // Show font size control for new text
+        newTextControls.style.display = 'flex';
+        
+        // Set default font size from detected properties or default
+        const defaultFontSize = newTextProperties?.fontSize || 16;
+        newTextFontSize.value = Math.round(defaultFontSize);
+        newTextFontSizeDisplay.textContent = Math.round(defaultFontSize) + 'pt';
+        
+        // Update placeholder with detected font info if available
+        if (newTextProperties) {
+            const fontInfo = `Font: ${newTextProperties.fontName}, Size: ${Math.round(newTextProperties.fontSize)}pt`;
+            textInput.placeholder = `Enter text here (${fontInfo})...`;
+        } else {
+            textInput.placeholder = 'Enter text here...';
+        }
+        
+        textAddBtn.textContent = '✨ Add';
+        textModal.classList.add('show');
+        textInput.value = '';
+        textInput.focus();
+    }
+});
+

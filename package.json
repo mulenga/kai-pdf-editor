@@ -1,0 +1,91 @@
+{
+  "name": "kai-pdf-editor",
+  "version": "1.0.0",
+  "description": "Kai PDF Editor - A modern PDF editing application with glassmorphic design",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "electron . --dev",
+    "build": "electron-builder --win --dir && node apply-icon.js && electron-builder --win --prepackaged dist/win-unpacked",
+    "build:portable": "electron-builder --win portable"
+  },
+  "keywords": [
+    "pdf",
+    "editor",
+    "electron"
+  ],
+  "author": "Joe",
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^28.0.0",
+    "electron-builder": "^26.0.12",
+    "rcedit": "^5.0.2"
+  },
+  "dependencies": {
+    "@pdf-lib/fontkit": "^1.1.1",
+    "pdf-lib": "^1.17.1"
+  },
+  "build": {
+    "appId": "com.joe.kaipdfeditor",
+    "productName": "Kai PDF Editor",
+    "copyright": "Copyright © 2024 Joe",
+    "icon": "assets/logo.ico",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "renderer.js",
+      "index.html",
+      "splash.html",
+      "styles.css",
+      "assets/**/*",
+      "node_modules/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "assets/",
+        "to": "assets/",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/logo.ico",
+      "signAndEditExecutable": false,
+      "fileAssociations": [
+        {
+          "ext": "pdf",
+          "name": "PDF Document",
+          "description": "PDF Document",
+          "icon": "assets/logo.ico",
+          "role": "Editor"
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Kai PDF Editor",
+      "uninstallDisplayName": "Kai PDF Editor",
+      "installerIcon": "assets/logo.ico",
+      "uninstallerIcon": "assets/logo.ico",
+      "installerHeaderIcon": "assets/logo.ico",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true,
+      "installerSidebar": null,
+      "license": null
+    }
+  }
+}

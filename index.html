@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://cdnjs.cloudflare.com blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';">
+    <title>Kai PDF Editor</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+    <div class="app-container">
+        <!-- Edit Mode Indicator -->
+        <div id="editModeIndicator" class="edit-mode-indicator" style="display: none;">
+            <div class="edit-mode-content">
+                <span class="edit-mode-icon">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+                </span>
+                <span class="edit-mode-text">Edit Mode Active</span>
+                <span class="edit-mode-hint">Click on any text to edit</span>
+            </div>
+        </div>
+
+        <!-- Toolbar -->
+        <div class="toolbar">
+            <div class="toolbar-left">
+                <div class="logo">
+                    <div class="logo-main">
+                        <span class="logo-text">Kai</span>
+                        <span class="logo-subtitle">PDF Editor</span>
+                    </div>
+                    <span class="logo-author">b y &nbsp; J o e</span>
+                </div>
+                <button id="openBtn" class="btn btn-primary">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+                    Open PDF
+                </button>
+                <button id="saveBtn" class="btn btn-secondary" disabled>
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+                    Save
+                </button>
+                <button id="saveAsBtn" class="btn btn-secondary" disabled>
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                    Save As
+                </button>
+            </div>
+            <div class="toolbar-center">
+                <div class="zoom-controls" id="zoomControls" style="display: none;">
+                    <button id="zoomOutBtn" class="btn-icon" title="Zoom Out">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                    </button>
+                    <span id="zoomLevel" class="zoom-level">100%</span>
+                    <button id="zoomInBtn" class="btn-icon" title="Zoom In">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg>
+                    </button>
+                    <button id="fitWidthBtn" class="btn-icon" title="Fit to Width">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+                    </button>
+                    <button id="fitPageBtn" class="btn-icon" title="Fit to Page">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><polyline points="21 15 21 21 15 21"/><polyline points="3 9 3 3 9 3"/></svg>
+                    </button>
+                </div>
+            </div>
+            <div class="toolbar-right">
+                <div class="page-controls">
+                    <button id="prevPageBtn" class="btn-icon" disabled>
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+                    </button>
+                    <span id="pageInfo" class="page-info">Page 1 of 1</span>
+                    <button id="nextPageBtn" class="btn-icon" disabled>
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Editor Tools -->
+        <div class="editor-toolbar">
+            <div class="tool-group">
+                <button id="readToolBtn" class="tool-btn active" title="Read - View PDF without editing">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+                    Read
+                </button>
+                <button id="textToolBtn" class="tool-btn" title="Edit PDF - Click on any text in the PDF to edit it">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>
+                    Edit PDF
+                </button>
+                <button id="highlightToolBtn" class="tool-btn" title="Highlight">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>
+                    Highlight
+                </button>
+                <button id="drawToolBtn" class="tool-btn" title="Draw / Signature">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/><path d="M2 2l7.586 7.586"/><circle cx="11" cy="11" r="2"/></svg>
+                    Draw / Signature
+                </button>
+                <button id="eraseToolBtn" class="tool-btn" title="Erase">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+                    Erase
+                </button>
+                <button id="imageToolBtn" class="tool-btn" title="Add/Replace Image">
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                    Image
+                </button>
+            </div>
+            <div class="tool-group">
+                <button id="undoBtn" class="tool-btn" title="Undo (Ctrl+Z)" disabled>
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+                    Undo
+                </button>
+                <button id="redoBtn" class="tool-btn" title="Redo (Ctrl+Y)" disabled>
+                    <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
+                    Redo
+                </button>
+            </div>
+            <div class="tool-group">
+                <input type="color" id="colorPicker" value="#1e40af" title="Color">
+                <input type="range" id="strokeWidth" min="1" max="20" value="3" title="Stroke Width">
+                <span id="strokeWidthValue">3px</span>
+            </div>
+        </div>
+
+        <!-- Main Content Area -->
+        <div class="content-area">
+            <div id="pdfContainer" class="pdf-container">
+                <div id="pdfViewer" class="pdf-viewer"></div>
+                <div id="textOverlay" class="text-overlay"></div>
+                <canvas id="annotationCanvas" class="annotation-canvas"></canvas>
+                <div id="cursorPreview" class="cursor-preview"></div>
+            </div>
+            <div id="emptyState" class="empty-state">
+                <div class="empty-state-content">
+                    <div class="empty-state-icon">
+                        <svg width="80" height="80" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/><polyline points="10 9 9 9 8 9"/></svg>
+                    </div>
+                    <h2>Welcome to Kai PDF Editor</h2>
+                    <p>Open a PDF file to start editing text with precision and style</p>
+                    <button id="openEmptyBtn" class="btn btn-primary">
+                        <svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/><line x1="12" y1="11" x2="12" y2="17"/><line x1="9" y1="14" x2="15" y2="14"/></svg>
+                        Open PDF File
+                    </button>
+                    <div class="app-version">by Joe • v1.0.0</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Text Input Modal -->
+        <div id="textModal" class="modal">
+            <div class="modal-content">
+                <h3 id="textModalTitle">Add Text</h3>
+                <textarea id="textInput" placeholder="Enter text here..." rows="4"></textarea>
+                <div id="newTextControls" class="new-text-controls" style="display: none;">
+                    <label for="newTextFontSize">Font Size:</label>
+                    <input type="number" id="newTextFontSize" min="8" max="72" value="16" style="width: 80px; padding: 5px; border-radius: 5px; border: 1px solid rgba(148, 163, 184, 0.3); background: rgba(30, 41, 59, 0.6); color: #e0e7ff;">
+                    <span id="newTextFontSizeDisplay">16pt</span>
+                </div>
+                <div id="fontSelectorContainer" class="font-selector-container" style="display: none; margin-top: 15px;">
+                    <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 10px;">
+                        <label for="fontSelector" style="color: #cbd5e1; font-size: 14px;">Font:</label>
+                        <select id="fontSelector" class="font-selector">
+                            <option value="Helvetica" style="font-family: 'Helvetica Neue', Arial, sans-serif; background: #1e293b; color: #e0e7ff;">Helvetica</option>
+                            <option value="Helvetica-Bold" style="font-family: 'Helvetica Neue', Arial, sans-serif; font-weight: bold; background: #1e293b; color: #e0e7ff;">Helvetica Bold</option>
+                            <option value="Helvetica-Oblique" style="font-family: 'Helvetica Neue', Arial, sans-serif; font-style: italic; background: #1e293b; color: #e0e7ff;">Helvetica Italic</option>
+                            <option value="Helvetica-BoldOblique" style="font-family: 'Helvetica Neue', Arial, sans-serif; font-weight: bold; font-style: italic; background: #1e293b; color: #e0e7ff;">Helvetica Bold Italic</option>
+                            <option value="Times-Roman" style="font-family: 'Times New Roman', Times, serif; background: #1e293b; color: #e0e7ff;">Times Roman</option>
+                            <option value="Times-Bold" style="font-family: 'Times New Roman', Times, serif; font-weight: bold; background: #1e293b; color: #e0e7ff;">Times Bold</option>
+                            <option value="Times-Italic" style="font-family: 'Times New Roman', Times, serif; font-style: italic; background: #1e293b; color: #e0e7ff;">Times Italic</option>
+                            <option value="Times-BoldItalic" style="font-family: 'Times New Roman', Times, serif; font-weight: bold; font-style: italic; background: #1e293b; color: #e0e7ff;">Times Bold Italic</option>
+                            <option value="Courier" style="font-family: 'Courier New', Courier, monospace; background: #1e293b; color: #e0e7ff;">Courier</option>
+                            <option value="Courier-Bold" style="font-family: 'Courier New', Courier, monospace; font-weight: bold; background: #1e293b; color: #e0e7ff;">Courier Bold</option>
+                            <option value="Courier-Oblique" style="font-family: 'Courier New', Courier, monospace; font-style: italic; background: #1e293b; color: #e0e7ff;">Courier Italic</option>
+                            <option value="Courier-BoldOblique" style="font-family: 'Courier New', Courier, monospace; font-weight: bold; font-style: italic; background: #1e293b; color: #e0e7ff;">Courier Bold Italic</option>
+                        </select>
+                    </div>
+                    <div id="fontPreview" class="font-preview">
+                        <span id="fontPreviewText">The quick brown fox jumps over the lazy dog</span>
+                    </div>
+                </div>
+                <div class="modal-actions">
+                    <button id="textCancelBtn" class="btn btn-secondary">
+                        <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                        Cancel
+                    </button>
+                    <button id="textAddBtn" class="btn btn-primary">
+                        <svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+                        Save
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+    <script src="renderer.js"></script>
+</body>
+</html>

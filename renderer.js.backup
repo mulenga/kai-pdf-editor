@@ -1,0 +1,258 @@
+// ... existing code ...
+
+// Combine PDF functionality
+function openCombineModal() {
+    if (!pdfDoc) {
+        alert('Please open a PDF first');
+        return;
+    }
+    
+    // Initialize page order if not set
+    if (pageOrder.length === 0) {
+        pageOrder = Array.from({length: totalPages}, (_, i) => i + 1);
+    }
+    
+    updatePagesList();
+    combineModal.classList.add('show');
+}
+
+function updatePagesList() {
+    if (!pagesList) return;
+    
+    pagesList.innerHTML = '';
+    
+    pageOrder.forEach((pageRef, index) => {
+        const pageItem = document.createElement('div');
+        pageItem.className = 'page-item';
+        pageItem.dataset.index = index;
+        pageItem.draggable = true;
+        
+        if (typeof pageRef === 'number') {
+            // Original page
+            pageItem.innerHTML = `
+                <span class="page-icon">📄</span>
+                <span class="page-label">Page ${pageRef}</span>
+                <button class="page-remove-btn" data-page-ref="${pageRef}">✕</button>
+            `;
+        } else if (pageRef.startsWith('blank-')) {
+            // Blank page
+            pageItem.innerHTML = `
+                <span class="page-icon">📄</span>
+                <span class="page-label">Blank Page</span>
+                <button class="page-remove-btn" data-page-ref="${pageRef}">✕</button>
+            `;
+        } else if (pageRef.startsWith('insert-')) {
+            // Inserted page from another PDF
+            const insertInfo = insertedPages[pageRef];
+            pageItem.innerHTML = `
+                <span class="page-icon">📎</span>
+                <span class="page-label">Inserted Page ${insertInfo?.pageIndex + 1 || ''}</span>
+                <button class="page-remove-btn" data-page-ref="${pageRef}">✕</button>
+            `;
+        }
+        
+        pagesList.appendChild(pageItem);
+    });
+    
+    // Add drag and drop functionality
+    setupPageDragAndDrop();
+}
+
+function setupPageDragAndDrop() {
+    const pageItems = pagesList.querySelectorAll('.page-item');
+    let draggedElement = null;
+    
+    pageItems.forEach(item => {
+        item.addEventListener('dragstart', (e) => {
+            draggedElement = item;
+            item.style.opacity = '0.5';
+        });
+        
+        item.addEventListener('dragend', () => {
+            item.style.opacity = '1';
+            draggedElement = null;
+        });
+        
+        item.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            const afterElement = getDragAfterElement(pagesList, e.clientY);
+            if (afterElement == null) {
+                pagesList.appendChild(draggedElement);
+            } else {
+                pagesList.insertBefore(draggedElement, afterElement);
+            }
+        });
+        
+        // Remove button
+        const removeBtn = item.querySelector('.page-remove-btn');
+        if (removeBtn) {
+            removeBtn.addEventListener('click', () => {
+                const pageRef = removeBtn.dataset.pageRef;
+                pageOrder = pageOrder.filter(ref => ref !== pageRef && (typeof ref === 'number' ? ref !== parseInt(pageRef) : ref !== pageRef));
+                if (insertedPages[pageRef]) {
+                    delete insertedPages[pageRef];
+                }
+                updatePagesList();
+            });
+        }
+    });
+}
+
+function getDragAfterElement(container, y) {
+    const draggableElements = [...container.querySelectorAll('.page-item:not(.dragging)')];
+    
+    return draggableElements.reduce((closest, child) => {
+        const box = child.getBoundingClientRect();
+        const offset = y - box.top - box.height / 2;
+        
+        if (offset < 0 && offset > closest.offset) {
+            return { offset: offset, element: child };
+        } else {
+            return closest;
+        }
+    }, { offset: Number.NEGATIVE_INFINITY }).element;
+}
+
+// Event listeners for combine modal
+if (addBlankPageBtn) {
+    addBlankPageBtn.addEventListener('click', () => {
+        const blankId = `blank-${Date.now()}`;
+        pageOrder.push(blankId);
+        insertedPages[blankId] = null; // Mark as blank
+        updatePagesList();
+    });
+}
+
+if (insertPdfBtn) {
+    insertPdfBtn.addEventListener('click', async () => {
+        try {
+            const result = await ipcRenderer.invoke('open-file-dialog', {
+                filters: [{ name: 'PDF Files', extensions: ['pdf'] }],
+                properties: ['openFile']
+            });
+            
+            if (result && result.filePaths && result.filePaths.length > 0) {
+                const filePath = result.filePaths[0];
+                await insertPdfPages(filePath);
+            }
+        } catch (error) {
+            console.error('Error opening PDF for insertion:', error);
+            alert('Error opening PDF: ' + error.message);
+        }
+    });
+}
+
+async function insertPdfPages(filePath) {
+    try {
+        const result = await ipcRenderer.invoke('read-file', filePath);
+        if (!result.success) {
+            alert('Error loading PDF: ' + result.error);
+            return;
+        }
+        
+        const { PDFDocument } = PDFLib;
+        const sourceArrayBuffer = result.data;
+        
+        // Create fresh copy
+        const bufferSize = sourceArrayBuffer.byteLength;
+        const freshBuffer = new ArrayBuffer(bufferSize);
+        const sourceView = new Uint8Array(sourceArrayBuffer);
+        const targetView = new Uint8Array(freshBuffer);
+        targetView.set(sourceView);
+        
+        const sourcePdf = await PDFDocument.load(freshBuffer);
+        const sourcePages = sourcePdf.getPages();
+        
+        // Show page selection dialog (simplified - insert all pages for now)
+        // In a full implementation, you'd let user select which pages to insert
+        for (let i = 0; i < sourcePages.length; i++) {
+            const insertId = `insert-${Date.now()}-${i}`;
+            insertedPages[insertId] = {
+                pdfBytes: freshBuffer,
+                pageIndex: i,
+                sourcePdf: sourcePdf
+            };
+            pageOrder.push(insertId);
+        }
+        
+        updatePagesList();
+        alert(`Inserted ${sourcePages.length} page(s) from the selected PDF`);
+    } catch (error) {
+        console.error('Error inserting PDF pages:', error);
+        alert('Error inserting PDF: ' + error.message);
+    }
+}
+
+if (combineSaveBtn) {
+    combineSaveBtn.addEventListener('click', async () => {
+        await applyPageCombination();
+    });
+}
+
+if (combineCancelBtn) {
+    combineCancelBtn.addEventListener('click', () => {
+        combineModal.classList.remove('show');
+        // Reset page order to original
+        pageOrder = [];
+        insertedPages = {};
+        if (pdfDoc) {
+            pageOrder = Array.from({length: totalPages}, (_, i) => i + 1);
+        }
+    });
+}
+
+async function applyPageCombination() {
+    if (!pdfLibDoc || pageOrder.length === 0) {
+        alert('No changes to apply');
+        return;
+    }
+    
+    try {
+        const { PDFDocument } = PDFLib;
+        const newPdf = await PDFDocument.create();
+        
+        // Copy pages in the specified order
+        for (const pageRef of pageOrder) {
+            if (typeof pageRef === 'number') {
+                // Original page from current PDF
+                const [copiedPage] = await newPdf.copyPages(pdfLibDoc, [pageRef - 1]);
+                newPdf.addPage(copiedPage);
+            } else if (pageRef.startsWith('blank-')) {
+                // Add blank page
+                const blankPage = newPdf.addPage([612, 792]); // Letter size
+                console.log('Added blank page');
+            } else if (pageRef.startsWith('insert-')) {
+                // Inserted page from another PDF
+                const insertInfo = insertedPages[pageRef];
+                if (insertInfo && insertInfo.sourcePdf) {
+                    const sourcePdf = await PDFDocument.load(insertInfo.pdfBytes);
+                    const [copiedPage] = await newPdf.copyPages(sourcePdf, [insertInfo.pageIndex]);
+                    newPdf.addPage(copiedPage);
+                    console.log(`Inserted page ${insertInfo.pageIndex + 1} from external PDF`);
+                }
+            }
+        }
+        
+        // Save the new combined PDF
+        const combinedBytes = await newPdf.save();
+        const arrayBuffer = combinedBytes.buffer || combinedBytes;
+        
+        // Save to current file path
+        const saveResult = await ipcRenderer.invoke('write-file', currentFilePath, arrayBuffer);
+        
+        if (saveResult && saveResult.success) {
+            alert('PDF combined successfully!');
+            combineModal.classList.remove('show');
+            
+            // Reload the PDF
+            await loadPdf(currentFilePath);
+        } else {
+            alert('Error saving combined PDF: ' + (saveResult?.error || 'Unknown error'));
+        }
+    } catch (error) {
+        console.error('Error combining PDFs:', error);
+        alert('Error combining PDFs: ' + error.message);
+    }
+}
+
+// ... existing code ...
